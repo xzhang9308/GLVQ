@@ -252,9 +252,6 @@ remains under the [Apache License 2.0](LICENSE-APACHE-2.0). This change does
 not revoke rights previously granted under Apache 2.0. See [NOTICE.md](NOTICE.md)
 for attribution and details of the GLVQ modifications.
 
-**Bit allocation and PV-Tuning remain outside this release; the core learnable
-lattice is implemented and available here.**
-
 ## Citation
 
 If you find GLVQ useful in your research, please cite our paper:
