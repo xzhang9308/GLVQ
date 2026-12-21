@@ -1,3 +1,10 @@
+<!--
+Copyright (c) NTUITIVE. All rights reserved.
+Licensed under the NTUitive Dual License Agreement.
+Non-Commercial Use Only.
+See LICENSE for details.
+-->
+
 # GLVQ licensing and attribution
 
 This is the official public reimplementation of GLVQ. The
@@ -8,11 +15,17 @@ included in this release.
 
 ## GLVQ
 
-The [NTUitive Dual License Agreement](LICENSE) applies to GLVQ-specific code,
-modifications and documentation in this distribution. It excludes the original
-AQLM code and other third-party material. Rights granted under earlier
-licenses remain in effect, including those for the
-[previous Apache-2.0 revision](https://github.com/xzhang9308/GLVQ/tree/0537f5ad03d7d378d4a7a1586945ada974145046).
+The [NTUitive Dual License Agreement](LICENSE) covers GLVQ-specific code,
+tests, scripts, configuration, documentation and illustrations. This includes
+the GLVQ content in the following files without individual license headers.
+
+- [config.example.json](config.example.json) contains a sample run configuration.
+- [recipe.json](recipe.json) defines the quantization and fine-tuning settings.
+- [VERSION](VERSION) identifies the code release.
+- [assets/glvq-overview.png](assets/glvq-overview.png) illustrates the GLVQ method.
+
+Rights granted under earlier licenses remain in effect, including those for
+the [previous Apache-2.0 revision](https://github.com/xzhang9308/GLVQ/tree/0537f5ad03d7d378d4a7a1586945ada974145046).
 
 Local additions and modifications include the GLVQ lattice implementation,
 Hadamard transforms, companding, activation-aware fitting, fixed-code block

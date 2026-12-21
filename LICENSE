@@ -1,11 +1,15 @@
 GLVQ — Learning Grouped Lattice Vector Quantizers for Low-Bit LLM Compression
 
-The Software covered by this agreement consists of the GLVQ-specific code,
-modifications and documentation in this distribution. It excludes the original
-AQLM code and other third-party material. AQLM remains available under the
-Apache License, Version 2.0 (see LICENSE-APACHE-2.0). This agreement does not
-restrict rights already granted under earlier licenses. See NOTICE.md for
-attribution and scope.
+This agreement covers the GLVQ-specific portions of the source code, tests,
+scripts, configuration files, documentation and illustrations in this
+distribution, including GLVQ modifications to third-party files. It also
+covers GLVQ material in config.example.json, recipe.json, VERSION and
+assets/glvq-overview.png, which have no individual license headers.
+
+The original AQLM code remains under the Apache License, Version 2.0
+(see LICENSE-APACHE-2.0). Other third-party material retains its own terms.
+This agreement does not restrict rights already granted under earlier
+licenses. See NOTICE.md for attribution and scope.
 
 NANYANG TECHNOLOGICAL UNIVERSITY - NTUITIVE PTE LTD
 Dual License Agreement
