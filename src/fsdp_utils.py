@@ -1,3 +1,6 @@
+# Modified by the GLVQ authors from AQLM src/pv_utils.py (e79a896, Apache-2.0).
+# See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
+
 """FSDP module-class discovery."""
 
 from typing import Tuple

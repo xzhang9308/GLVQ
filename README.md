@@ -10,12 +10,12 @@
 [![Paper](https://img.shields.io/badge/NeurIPS_2025-Paper-8c1b13?style=flat-square)](https://proceedings.neurips.cc/paper_files/paper/2025/hash/a0183ad2088503d707669e1d222bc8c4-Abstract-Conference.html)
 [![arXiv](https://img.shields.io/badge/arXiv-2510.20984-b31b1b?style=flat-square&logo=arxiv)](https://arxiv.org/abs/2510.20984)
 [![PyTorch](https://img.shields.io/badge/PyTorch-Implementation-ee4c2c?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org/)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](LICENSE)
+[![NTUitive Non-Commercial License](https://img.shields.io/badge/License-NTUitive_Non--Commercial-blue?style=flat-square)](LICENSE)
 
 Official PyTorch reimplementation of **GLVQ**, a learnable lattice vector
 quantization method for low-bit large language model compression.
 
-[Installation](#installation) · [Quick Start](#try-the-learnable-lattice) · [Training](#run-and-resume) · [Model Loading](#load-the-final-model) · [Citation](#citation)
+[Installation](#installation) · [Quick Start](#try-the-learnable-lattice) · [Training](#run-and-resume) · [Model Loading](#load-the-final-model) · [License](#source-and-license) · [Citation](#citation)
 
 </div>
 
@@ -27,8 +27,7 @@ The original GLVQ implementation used an internal company framework. This
 official reimplementation redevelops the method on a publicly available
 PyTorch/AQLM engineering base, without that internal dependency.
 
-Release: **2026.11.10**. This directory is self-contained: copy its contents into
-your public repository or working directory. Importing it requires no parent
+Code release: **2026.11.10**. This directory is self-contained. Importing it requires no parent
 development repository or company framework. Full model runs require your own
 model weights and data, which are not distributed here.
 
@@ -168,6 +167,9 @@ paths, configuration, model config, and source. Use a new output directory after
 changing these. Do not replace input model/data files in place: the launcher
 does not hash every byte of the base model and corpus.
 
+To resume an existing run, use the exact Git revision that started it. Even
+changes to license comments in Python files affect the source hash.
+
 Outputs include `status.json`, per-stage logs and completion records,
 `*-ppl/results.json`, and `model/` with merged final quantized layer files.
 Insufficient resources cause a failure rather than silently reducing the
@@ -238,10 +240,17 @@ execution or establish full-model accuracy.
 
 ## Source and license
 
-The public engineering base is [AQLM](https://github.com/Vahe1994/AQLM), upstream
-commit `e79a896`, under Apache-2.0. GLVQ-specific additions implement the
-learnable lattice and supporting transforms, fitting, and training flow.
-See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md) for licensing and attribution.
+GLVQ-specific code, modifications and documentation are available under the
+**[NTUitive Dual License Agreement](LICENSE) (Non-Commercial Use Only)**.
+You may use, modify and redistribute them for non-commercial purposes, including
+research and teaching, subject to the agreement. Commercial use requires a
+separate license. Contact [NTUitive](https://www.ntuitive.sg/contact-us) for
+commercial licensing.
+
+The original [AQLM code](https://github.com/Vahe1994/AQLM/tree/e79a896ed6656fe4ed06193d42d004e7d0bbdbb2)
+remains under the [Apache License 2.0](LICENSE-APACHE-2.0). This change does
+not revoke rights previously granted under Apache 2.0. See [NOTICE.md](NOTICE.md)
+for attribution and details of the GLVQ modifications.
 
 **Bit allocation and PV-Tuning remain outside this release; the core learnable
 lattice is implemented and available here.**

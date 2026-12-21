@@ -1,3 +1,6 @@
+# Modified by the GLVQ authors from AQLM main.py (e79a896, Apache-2.0).
+# See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
+
 import inspect
 import os
 import time

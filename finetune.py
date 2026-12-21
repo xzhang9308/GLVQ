@@ -1,3 +1,6 @@
+# Modified by the GLVQ authors from AQLM finetune.py (e79a896, Apache-2.0).
+# See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
+
 """
 Fine-tune continuous GLVQ parameters with fixed discrete codes;
 based on https://github.com/huggingface/transformers/blob/main/examples/pytorch/language-modeling/run_clm.py

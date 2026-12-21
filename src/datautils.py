@@ -1,3 +1,6 @@
+# Modified by the GLVQ authors from AQLM src/datautils.py (e79a896, Apache-2.0).
+# See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
+
 """Frozen calibration/evaluation tokens and shared training data helpers."""
 
 import os

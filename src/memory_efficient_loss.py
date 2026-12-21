@@ -1,3 +1,6 @@
+# Modified by the GLVQ authors from AQLM src/memory_efficient_loss.py (e79a896, Apache-2.0).
+# See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
+
 """
 Utility functions for computing a KL divergence loss without materializing all logits / logprobs simultaneously
 """

@@ -1,3 +1,6 @@
+# Modified by the GLVQ authors from AQLM src/utils.py (e79a896, Apache-2.0).
+# See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
+
 """Common utilities for GLVQ calibration and distributed training"""
 
 from __future__ import annotations

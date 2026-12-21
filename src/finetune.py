@@ -1,3 +1,6 @@
+# Modified by the GLVQ authors from AQLM src/finetune.py (e79a896, Apache-2.0).
+# See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
+
 """Utilities for internal **block-wise** finetuning used during initial AQLM calibration"""
 
 from __future__ import annotations

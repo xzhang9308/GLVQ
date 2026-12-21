@@ -1,3 +1,6 @@
+# Modified by the GLVQ authors from AQLM src/configurable_adam.py (e79a896, Apache-2.0).
+# See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
+
 import math
 from typing import Iterable, Optional, Tuple, Union
 
