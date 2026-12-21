@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Portable, fixed-recipe GLVQ pipeline. Run --help for configuration."""
 import argparse
 import fcntl

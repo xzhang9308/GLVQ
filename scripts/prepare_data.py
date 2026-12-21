@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """Build model-specific calibration, disjoint E2E, and frozen evaluation tokens."""
 
 import argparse

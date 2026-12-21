@@ -1,3 +1,8 @@
+# Copyright (c) NTUITIVE. All rights reserved.
+# Licensed under the NTUitive Dual License Agreement.
+# Non-Commercial Use Only.
+# See LICENSE for details.
+
 """CPU integration of distillation, optimizer resume and both export handoffs.
 
 This exercises real model/loss/optimizer/export code. CUDA FSDP and pinned-memory
