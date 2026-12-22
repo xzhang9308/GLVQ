@@ -4,11 +4,12 @@
 # Non-Commercial Use Only.
 # See LICENSE for details.
 
-"""Portable, fixed-recipe GLVQ pipeline. Run --help for configuration."""
+"""GLVQ PTQ with optional fixed-code E2E and PV-Tuning. Run --help for configuration."""
 import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -20,6 +21,7 @@ import time
 ROOT = Path(__file__).resolve().parent
 E2E_EPOCHS = 5
 E2E_STEPS = E2E_EPOCHS * 256
+PIPELINES = ("ptq-pv", "ptq-e2e", "ptq-e2e-pv")
 PROFILES = {
     "mistral7b": ("mistral", "MistralDecoderLayer", 8192, 16),
     "llama2-7b": ("llama", "LlamaDecoderLayer", 4096, 128),
@@ -67,12 +69,38 @@ def load_config(path):
     path = Path(path).resolve()
     config = json.loads(path.read_text())
     required = {"profile", "model", "output", "redpajama", "c4", "wiki"}
-    allowed = required | {"gpus", "loss_tokens_per_chunk", "accuracy"}
+    pv_keys = {"pv_p_lr", "pv_v_lr", "pv_steps"}
+    allowed = required | pv_keys | {
+        "gpus", "loss_tokens_per_chunk", "accuracy", "pipeline", "ptq_checkpoint", "e2e_state",
+    }
     if required - config.keys() or config.keys() - allowed:
         raise ValueError(f"Required keys: {sorted(required)}; allowed keys: {sorted(allowed)}")
     if config["profile"] not in PROFILES:
         raise ValueError(f"profile must be one of {list(PROFILES)}")
-    for key in ("model", "output", "redpajama", "c4", "wiki"):
+    pipeline = config.setdefault("pipeline", "ptq-pv")
+    if pipeline not in PIPELINES:
+        raise ValueError(f"pipeline must be one of {PIPELINES}")
+    if pipeline == "ptq-e2e" and (pv_keys | {"ptq_checkpoint", "e2e_state"}) & config.keys():
+        raise ValueError("PV settings and imported checkpoints require a PV pipeline")
+    if "e2e_state" in config and (pipeline != "ptq-e2e-pv" or "ptq_checkpoint" not in config):
+        raise ValueError("e2e_state requires ptq-e2e-pv and its matching ptq_checkpoint")
+    if pipeline == "ptq-e2e-pv" and "ptq_checkpoint" in config and "e2e_state" not in config:
+        raise ValueError("Supply both ptq_checkpoint and e2e_state to continue an existing E2E run")
+    if pipeline.endswith("-pv"):
+        direct = pipeline == "ptq-pv"
+        config.setdefault("pv_p_lr", 1e-4 if direct else 1e-6)
+        config.setdefault("pv_v_lr", 1e-2 if direct else 3e-3)
+        for key in ("pv_p_lr", "pv_v_lr"):
+            value = config[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} must be a finite positive learning rate")
+        if "pv_steps" in config and (type(config["pv_steps"]) is not int or config["pv_steps"] <= 0):
+            raise ValueError("pv_steps must be a positive integer")
+    for key in ("model", "output", "redpajama", "c4", "wiki", "ptq_checkpoint", "e2e_state"):
+        if key not in config:
+            continue
+        if not isinstance(config[key], str) or not config[key].strip():
+            raise ValueError(f"Expected a path for {key}")
         p = Path(config[key]).expanduser()
         config[key] = str((path.parent / p).resolve() if not p.is_absolute() else p.resolve())
     config.setdefault("gpus", [0, 1, 2, 3])
@@ -98,7 +126,10 @@ def commands(config):
     _, block, seqlen, val = PROFILES[config["profile"]]
     output = Path(config["output"])
     data = output / "data"
-    ptq = output / "ptq/checkpoint"
+    direct = config["pipeline"] == "ptq-pv"
+    use_pv = config["pipeline"].endswith("-pv")
+    reuse = "ptq_checkpoint" in config
+    ptq = Path(config.get("ptq_checkpoint", output / "ptq/checkpoint"))
     p_only = output / "p-only/checkpoint"
     extended = output / "extended/checkpoint"
     exported = output / "p-only-export"
@@ -132,7 +163,7 @@ def commands(config):
                 cmd += ["--state", state]
             add(f"{name}-{mode}", cmd)
 
-    def export(name, source, state, destination):
+    def export(name, source, state, destination, *, pv=False):
         add(
             name,
             [
@@ -142,10 +173,10 @@ def commands(config):
                 config["model"],
                 "--quantized_model",
                 source,
-                "--p_finetuned_state_dict",
+                "--pv_finetuned_state_dict" if pv else "--p_finetuned_state_dict",
                 state,
                 "--load_dtype",
-                "bfloat16",
+                "float32" if pv else "bfloat16",
                 "--save",
                 destination,
             ],
@@ -169,10 +200,16 @@ def commands(config):
             config["c4"],
             "--wiki",
             config["wiki"],
+            *(["--eval-only"] if reuse else ["--skip-e2e"] if direct else []),
         ],
     )
-    evaluate("float")
+    if not reuse:
+        evaluate("float")
     recipe = json.loads((ROOT / "recipe.json").read_text())
+    if direct:
+        recipe["finetune_max_epochs"] = 8
+        if config["profile"] == "llama2-7b":
+            recipe.update(glvq_companding_mu=0.1, glvq_hessian_damp=0.03)
     ptq_cmd = [
         py,
         "main.py",
@@ -192,114 +229,110 @@ def commands(config):
             ptq_cmd += ["--" + key]
         elif value is not False:
             ptq_cmd += ["--" + key, value]
-    add("ptq", ptq_cmd)
+    if not reuse:
+        add("ptq", ptq_cmd)
     evaluate("ptq", ptq)
-    for name, source, destination in (
-        ("p-only", ptq, p_only),
-        ("extended", exported, extended),
-    ):
-        if name == "extended":
-            export("export-p-only", ptq, p_only / "final_model_state_dict.pt", exported)
+    def train(name, source, destination, *, pv=False):
         cmd = [
-            py,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            f"--nproc-per-node={len(config['gpus'])}",
-            "finetune.py",
-            "--base_model",
-            config["model"],
-            "--quantized_model",
-            source,
-            "--model_seqlen",
-            seqlen,
-            "--block_type",
-            block,
-            "--load_dtype",
-            "bfloat16",
-            "--amp_dtype",
-            "bfloat16",
-            "--dataset_name",
-            data / "e2e-hf",
-            "--seed",
-            42,
-            "--update_codebooks_and_scales",
-            "--lr",
-            "1e-5",
-            "--adam_beta1",
-            0.9,
-            "--adam_beta2",
-            0.95,
-            "--batch_size",
-            8,
-            "--microbatch_size",
-            1,
-            "--max_epochs",
-            E2E_EPOCHS,
-            "--max_optimizer_steps",
-            E2E_STEPS,
-            "--max_grad_norm",
-            1.0,
-            "--gradient_checkpointing",
-            "--loss_tokens_per_chunk",
-            config["loss_tokens_per_chunk"],
-            "--print_every_steps",
-            8,
-            "--eval_every_steps",
-            256,
-            "--save_every_steps",
-            64,
-            "--eval_before_training",
-            "--eval_datasets",
-            "wikitext2",
-            "--keep_best_model",
-            "--save_final_model",
-            "--save",
-            destination,
-            "--attn_implementation",
-            "sdpa",
-            "--offload_teacher_params",
-            "--offload_optimizer",
-            "--limit_all_gathers",
-            "--num_workers",
-            2,
+            py, "-m", "torch.distributed.run", "--standalone",
+            f"--nproc-per-node={len(config['gpus'])}", "finetune.py",
+            "--base_model", config["model"], "--quantized_model", source,
+            "--model_seqlen", seqlen, "--block_type", block,
+            "--load_dtype", "bfloat16", "--amp_dtype", "bfloat16", "--master_dtype", "float32",
+            "--dataset_name", data / ("pv-hf" if pv else "e2e-hf"),
+            "--seed", 42, "--update_codebooks_and_scales",
+            "--lr", config["pv_p_lr"] if pv else "1e-5",
+            "--adam_beta1", 0.9, "--adam_beta2", 0.95,
+            "--batch_size", pv_batch(config) if pv else 8, "--microbatch_size", 1,
+            "--max_epochs", 1 if pv else E2E_EPOCHS,
+            "--max_grad_norm", 1.0, "--gradient_checkpointing",
+            "--loss_tokens_per_chunk", config["loss_tokens_per_chunk"],
+            "--print_every_steps", 1 if pv else 8, "--save_every_steps", 128 if pv else 64,
+            "--save_final_model", "--save", destination, "--attn_implementation", "sdpa",
+            "--offload_teacher_params", "--offload_optimizer", "--limit_all_gathers", "--num_workers", 2,
         ]
-        if name == "extended":
+        if name != "p-only":
             cmd += ["--update_non_quantized_parameters"]
+        if pv:
+            cmd += [
+                "--update_codes", "--p_optimizer", "lamb" if direct else "adam",
+                "--code_lr", config["pv_v_lr"], "--max_code_change_per_step", 0.01,
+                "--code_trust_ratio", 0.01,
+            ]
+            if not direct:
+                cmd += ["--initial_state_dict", config.get("e2e_state", extended / "final_model_state_dict.pt")]
+            if "pv_steps" in config:
+                cmd += ["--max_optimizer_steps", config["pv_steps"]]
+        else:
+            cmd += [
+                "--max_optimizer_steps", E2E_STEPS, "--eval_every_steps", 256,
+                "--eval_before_training", "--eval_datasets", "wikitext2", "--keep_best_model",
+            ]
         if config["profile"] == "qwen25-7b":
             cmd += ["--use_fast_tokenizer"]
         add(name, cmd)
-        evaluate(name, source, destination / "final_model_state_dict.pt")
-    export("export-final", exported, extended / "final_model_state_dict.pt", final)
+
+    if not direct and not reuse:
+        train("p-only", ptq, p_only)
+        evaluate("p-only", ptq, p_only / "final_model_state_dict.pt")
+        export("export-p-only", ptq, p_only / "final_model_state_dict.pt", exported)
+        train("extended", exported, extended)
+        evaluate("extended", exported, extended / "final_model_state_dict.pt")
+    if use_pv:
+        if "e2e_state" in config:
+            evaluate("extended", ptq, config["e2e_state"])
+        pack = [
+            py, "-m", "scripts.prepare_pv", "--model", config["model"],
+            "--redpajama", config["redpajama"], "--output", data / "pv-hf",
+            "--seqlen", seqlen, "--batch-size", pv_batch(config),
+        ]
+        if "pv_steps" in config:
+            pack += ["--steps", config["pv_steps"]]
+        add("prepare-pv", pack)
+        pv = output / "pv/checkpoint"
+        train("pv", ptq, pv, pv=True)
+        export("export-final", ptq, pv / "final_model_state_dict.pt", final, pv=True)
+        evaluate("pv", final)
+    else:
+        export("export-final", exported, extended / "final_model_state_dict.pt", final)
     return plan
 
 
-def validate_stage(name, output, layers):
+def pv_batch(config):
+    # One Mi-token step, independent of sequence length and world size.
+    return (1 << 20) // PROFILES[config["profile"]][2]
+
+
+def packed_steps(output):
+    return json.loads((output / "data/pv-hf/packing.json").read_text())["steps"]
+
+
+def validate_stage(name, output, layers, config=None):
     if name == "prepare-data":
-        required_exist = all(
-            (output / "data" / p).is_file()
-            for p in (
-                "calibration.pt",
-                "calibration.pt.json",
-                "e2e.pt",
-                "e2e.pt.json",
-                "e2e-hf/state.json",
-                "wikitext2.pt",
-                "c4.pt",
-                "complete.txt",
-            )
-        )
-        if not required_exist:
-            return False
         from scripts.prepare_data import e2e_dataset_complete, frozen_tokens_complete
 
         data = output / "data"
-        if not all(
-            frozen_tokens_complete(data / f"{name}.pt") for name in ("calibration", "e2e", "wikitext2", "c4")
-        ):
+        if not (data / "complete.txt").is_file():
+            return False
+        if not all(frozen_tokens_complete(data / f"{key}.pt") for key in ("wikitext2", "c4")):
+            return False
+        if config and "ptq_checkpoint" in config:
+            return True
+        length = PROFILES[config["profile"]][2] if config else None
+        if not frozen_tokens_complete(data / "calibration.pt", (1024, 1, length) if length else None):
+            return False
+        if config and config["pipeline"] == "ptq-pv":
+            return True
+        if not frozen_tokens_complete(data / "e2e.pt", (2048, 1, length) if length else None):
             return False
         shape = json.loads((data / "e2e.pt.json").read_text())["shape"]
         return len(shape) == 3 and e2e_dataset_complete(data / "e2e-hf", 2048, shape[-1])
+    if name == "prepare-pv":
+        from scripts.prepare_pv import valid
+
+        return valid(output / "data/pv-hf", PROFILES[config["profile"]][2], pv_batch(config), config.get("pv_steps"))
+    if name == "pv":
+        return training_complete(output / "pv/checkpoint", packed_steps(output))
     if name == "ptq":
         return complete_layers(output / "ptq/checkpoint", layers)
     if name in ("p-only", "extended"):
@@ -333,6 +366,10 @@ def main():
     if model_config["model_type"] != PROFILES[config["profile"]][0]:
         raise ValueError("model_type does not match profile")
     layers = model_config["num_hidden_layers"]
+    if "ptq_checkpoint" in config and not exported_layers(config["ptq_checkpoint"], layers):
+        raise ValueError("Incomplete imported PTQ layer checkpoint")
+    if "e2e_state" in config and not Path(config["e2e_state"]).is_file():
+        raise FileNotFoundError(config["e2e_state"])
     output = Path(config["output"])
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".lock").open("w") as lock:
@@ -386,9 +423,12 @@ def main():
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, stop)
         for name, cmd in plan:
+            if name == "pv" and "--max_optimizer_steps" not in cmd:
+                # The complete-batch budget is known only after packing.
+                cmd = [*cmd, "--max_optimizer_steps", str(packed_steps(output))]
             stage = output / name
             marker = stage / "complete.json"
-            if marker.is_file() and validate_stage(name, output, layers):
+            if marker.is_file() and validate_stage(name, output, layers, config):
                 print(f"SKIP {name}: complete", flush=True)
                 state["stages"][name] = "complete"
                 continue
@@ -411,7 +451,7 @@ def main():
                     )
                     rc = child.wait()
                     child = None
-                if rc != 0 or not validate_stage(name, output, layers):
+                if rc != 0 or not validate_stage(name, output, layers, config):
                     raise RuntimeError(f"{name} failed or produced incomplete output; see {log}")
             except Exception:
                 state["status"] = "failed"

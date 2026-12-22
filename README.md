@@ -34,9 +34,12 @@ The original GLVQ implementation used an internal company framework. This
 official reimplementation redevelops the method on a publicly available
 PyTorch/AQLM engineering base, without that internal dependency.
 
-Code release: **2026.11.10**. This directory is self-contained. Importing it requires no parent
-development repository or company framework. Full model runs require your own
-model weights and data, which are not distributed here.
+## Updates
+
+- **2026.12.22** — Added [PV-Tuning](https://arxiv.org/abs/2405.14852). **PTQ → PV-Tuning** is now the default.
+- **2026.12.22** — Updated the [GLVQ license](LICENSE).
+- **2026.11.10** — Released the official PyTorch implementation with uniform 2-bit PTQ and two-stage E2E.
+- **2025.10.23–24** — Added the project overview, selected paper results and citation.
 
 ## Included components
 
@@ -48,8 +51,8 @@ model weights and data, which are not distributed here.
 | Activation-aware fitting with GPTQ error feedback | Included |
 | Block reconstruction and fixed-code end-to-end fine-tuning | Included |
 | Data preparation, evaluation, resume, and layer-checkpoint export | Included |
+| PV-Tuning | Included |
 | Bit allocation / mixed-bit allocation | **Not included yet** |
-| PV-Tuning | **Not included yet** |
 
 The lattice is learned, rather than only using a fixed E8P codebook:
 [`GLVQWeight`](src/glvq.py) registers a trainable full 8×8 generator for each
@@ -60,36 +63,27 @@ applies the learned generators and inverse companding/rotations.
 
 During block reconstruction and both end-to-end stages, discrete codes stay
 frozen. **P-only** optimizes continuous quantizer parameters; **extended E2E**
-also updates non-quantized model parameters. Neither stage is PV-Tuning: this
-release does not update discrete codes during E2E. Code reassignment during
-initial PTQ fitting is part of the lattice quantizer.
+also updates non-quantized model parameters. PV-Tuning updates both continuous
+parameters and discrete codes.
 
 ## Release recipe
 
-The release uses the following uniform 2-bit quantization and fine-tuning pipeline:
+Set `pipeline` in your configuration to select a training path.
 
-```text
-Two-sided block-2048 Hadamard
-  → learnable group-wise μ companding
-  → d8 E8P / full generator fitting (group size 128, uniform 2-bit codes)
-  → block reconstruction
-  → P-only E2E: 5 epochs
-  → extended fixed-code E2E: 5 epochs
-```
+| `pipeline` | Training path | PV learning rates (P / V) |
+| --- | --- | --- |
+| **`ptq-pv`** (default, recommended) | PTQ → PV-Tuning | `1e-4` / `1e-2` |
+| `ptq-e2e` | PTQ → P-only → extended E2E | — |
+| `ptq-e2e-pv` | PTQ → P-only → extended E2E → PV-Tuning | `1e-6` / `3e-3` |
 
-[`recipe.json`](recipe.json) contains PTQ settings, including top-8 E8P candidate
-search and 20×10 fitting limits with early stopping. Both E2E stages use a learning rate of `1e-5` and run for 5 epochs
-(1,280 optimizer updates per stage), with effective batch 8, microbatch 1,
-and seed 42. Extended E2E starts from the final P-only checkpoint. Use a new
-output directory when switching from the previous E2E recipe.
+[`recipe.json`](recipe.json) contains the base PTQ settings. Block reconstruction
+runs for up to 8 epochs on the direct path and 2 on the E2E paths.
+Set `"pipeline": "ptq-e2e"` to keep the previous workflow.
 
 ## Installation
 
 Use Linux, Python 3.12, and NVIDIA CUDA GPUs for full quantization/training.
-Four GPUs are the established full-model configuration. The launcher accepts
-1, 2, 4, or 8 GPUs while preserving effective batch 8; other GPU counts are not
-established full-model reproduction configurations. CPU suffices for the small
-example and regression tests.
+The launcher supports 1, 2, 4, or 8 GPUs.
 
 ```bash
 python3.12 -m venv .venv
@@ -99,8 +93,8 @@ python -m pip install -r requirements.txt
 
 Key dependencies in [`requirements.txt`](requirements.txt) include PyTorch
 2.13.0 and Transformers 4.43.4. Install the PyTorch build appropriate for your
-CUDA driver. This is not a complete transitive-dependency lockfile.
-Optional five-task zero-shot evaluation requires:
+CUDA driver. For optional five-task zero-shot evaluation, install the
+additional dependencies below.
 
 ```bash
 python -m pip install -r requirements-eval.txt
@@ -110,8 +104,7 @@ python -m pip install -r requirements-eval.txt
 
 From this directory, run a small CPU example using synthetic tensors. It fits
 a lattice, checks generator gradients and parameter updates, and decodes a
-weight matrix. It downloads nothing and writes no checkpoint; it is not a
-benchmark.
+weight matrix.
 
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m scripts.demo_lattice
@@ -127,6 +120,7 @@ directory. Use a machine with sufficient GPU memory, host RAM, and storage.
 
 | Field | Meaning |
 | --- | --- |
+| `pipeline` | [Training path](#release-recipe), default `ptq-pv` |
 | `profile` | Model profile defined in [`run.py`](run.py) |
 | `model` | Local Hugging Face base model directory with weights, config, and native tokenizer |
 | `output` | New output directory; reuse it to resume the same run |
@@ -136,6 +130,9 @@ directory. Use a machine with sufficient GPU memory, host RAM, and storage.
 | `gpus` | Physical GPU indices; default `[0, 1, 2, 3]` |
 | `accuracy` | Default `false`; enables HellaSwag, PIQA, WinoGrande, ARC-Easy, ARC-Challenge |
 | `loss_tokens_per_chunk` | Optional KL memory control; default 1024 for Qwen, 256 otherwise |
+| `pv_p_lr`, `pv_v_lr`, `pv_steps` | Optional PV learning rates and step limit |
+| `ptq_checkpoint` | Existing PTQ layer directory for starting PV directly |
+| `e2e_state` | For PV after an existing E2E run, supply `extended/checkpoint/final_model_state_dict.pt` and its matching `ptq_checkpoint` |
 
 Obtain models and datasets separately under their own licenses. Model folders
 can be prepared with Hugging Face `snapshot_download`; Arrow inputs come from
@@ -143,9 +140,12 @@ the corresponding datasets caches. Use each model's native tokenizer. Optional
 accuracy evaluation uses the standard lm_eval/Hugging Face caches.
 
 Preparation freezes 1024 PTQ sequences including validation (seed 0), 2048 E2E
-sequences (seed 20260811), WikiText-2 test text, and 256 C4 windows. E2E sampling
+sequences when needed (seed 20260811), WikiText-2 test text, and 256 C4 windows. E2E sampling
 excludes PTQ token spans using provenance metadata and retains native special
 token IDs. PPL uses complete windows, BF16 decoded weights, and FP32 cross-entropy.
+
+PV uses one pass over the packed RedPajama training shards by default,
+with 1,048,576 tokens per update. Incomplete batches are dropped.
 
 ## Run and resume
 
@@ -157,32 +157,25 @@ python run.py config.json --dry-run
 python run.py config.json
 ```
 
-Stages: data preparation → float PPL → PTQ/block reconstruction → PTQ PPL →
-P-only → P-only PPL → merge P-only weights → extended E2E → final PPL → final
-layer-checkpoint export. `accuracy=true` adds accuracy evaluation after the
-float, PTQ, and extended E2E stages.
+The default pipeline runs PTQ, applies PV-Tuning and evaluates the exported
+model on WikiText-2 and C4. Set `accuracy` to `true` for zero-shot evaluation.
 
-P-only runs 1280 optimizer steps and extended E2E runs 2560. Recoverable state
-is saved every 64 steps. Stage handoffs and final evaluation use the
+Each E2E stage runs 1,280 updates and saves every 64 steps. PV saves every
+128 steps. To request a save after the next PV update, run
+`touch /path/to/output/pv/checkpoint.request`.
+
+Stage handoffs and final evaluation use the
 **fixed-budget final checkpoint**. `best_model_state_dict.pt` is diagnostic;
 the launcher does not select it for the next stage or final reporting.
 
-The launcher locks the output directory, verifies stage outputs, skips completed
-stages, resumes PTQ by layer, and resumes E2E from saved optimizer/model state.
-It checks frozen data hashes and binds each output directory to the input
-paths, configuration, model config, and source. Use a new output directory after
-changing these. Do not replace input model/data files in place: the launcher
-does not hash every byte of the base model and corpus.
-
-To resume an existing run, use the exact Git revision that started it. Even
-changes to license comments in Python files affect the source hash.
+To resume, repeat the command with the same code, configuration, inputs and output directory.
 
 Outputs include `status.json`, per-stage logs and completion records,
 `*-ppl/results.json`, and `model/` with merged final quantized layer files.
-Insufficient resources cause a failure rather than silently reducing the
-budget. At 1024×8192 tokens and hidden size 4096, three FP16 activation buffers
+
+At 1024×8192 tokens and hidden size 4096, three FP16 activation buffers
 alone occupy roughly 192 GiB of host memory, before model/runtime overhead.
-GPU requirements vary; evaluation materializes BF16 weights and full logits.
+Evaluation materializes BF16 weights and full logits on the GPU.
 
 ## Load the final model
 
@@ -219,31 +212,16 @@ initialization state and may include module caches; their file size is not a
 compact deployment-size measurement. Export/merge does not implement compact
 safetensors deployment.
 
-## Tests and validation limits
+## Tests
 
 ```bash
 python -m pip install -r requirements-dev.txt
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest -q
 ```
 
-Tests cover lattice encoding/decoding, learned generators and companding,
-fixed-code updates, actual PTQ/block reconstruction on tiny Llama/Mistral/Qwen2
-models, chunked KL gradients, optimizer resume, export/reload, data preparation
-recovery, PPL evaluation, and the portable launcher. Tests create synthetic
-model/data fixtures in pytest's temporary directory; no pretrained downloads
-are needed. CUDA optimizer tests skip without CUDA.
-
-Release validation on Linux/Python 3.12.3, PyTorch 2.13.0, and Transformers
-4.43.4: **62 passed, 3 CUDA-only cases skipped** with GPUs hidden. The synthetic
-lattice example and dependency consistency check also passed. The regression
-suite ran against a standalone copy of this directory, without imports from
-the parent development repository.
-
-Full-model PTQ and both E2E stages have been exercised in the source implementation
-for Mistral-7B, Llama-2-7B, and Qwen2.5-7B. Llama-3.1-8B has PTQ coverage;
-its complete two-stage E2E workflow remains unvalidated. Full-scale multi-GPU
-training was not rerun for this release. CPU tests do not validate CUDA/FSDP
-execution or establish full-model accuracy.
+The tests use synthetic data to cover PTQ, fixed-code E2E, PV-Tuning,
+checkpoint recovery, export and evaluation. CUDA-only tests skip automatically
+on CPU hosts.
 
 ## Source and license
 

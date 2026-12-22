@@ -34,13 +34,14 @@ def test_portable_dry_run_writes_nothing(tmp_path):
         check=True,
     )
     assert "[export-final]" in result.stdout
-    assert "[extended-ppl]" in result.stdout
+    assert "[pv-ppl]" in result.stdout
+    assert "[extended-ppl]" not in result.stdout and "[p-only]" not in result.stdout
     assert not (tmp_path / "output").exists()
 
 
 @pytest.mark.parametrize("profile", ["mistral7b", "llama2-7b", "llama31-8b", "qwen25-7b"])
 def test_fixed_recipe_and_final_checkpoint_handoff(tmp_path, profile):
-    config = load_config(config_file(tmp_path, profile=profile))
+    config = load_config(config_file(tmp_path, profile=profile, pipeline="ptq-e2e"))
     plan = dict(commands(config))
     ptq = plan["ptq"]
     assert ptq[ptq.index("--glvq_codebook") + 1] == "e8p"
@@ -128,3 +129,67 @@ def test_failed_stage_is_not_marked_complete(tmp_path, monkeypatch):
         run.main()
     assert not (tmp_path / "output/ptq/complete.json").exists()
     assert json.loads((tmp_path / "output/status.json").read_text())["status"] == "failed"
+
+
+@pytest.mark.parametrize("profile", run.PROFILES)
+@pytest.mark.parametrize("pipeline", run.PIPELINES)
+def test_pipeline_handoffs_and_cli(tmp_path, profile, pipeline):
+    from finetune import parse_args
+
+    config = load_config(config_file(tmp_path, profile=profile, pipeline=pipeline, accuracy=True))
+    plan = dict(commands(config))
+    direct = pipeline == "ptq-pv"
+    assert ("--skip-e2e" in plan["prepare-data"]) == direct
+    assert ("extended" in plan) == ("p-only" in plan) == (not direct)
+    assert ("pv" in plan) == ("prepare-pv" in plan) == pipeline.endswith("-pv")
+    args = {key: parse_args(cmd[cmd.index("finetune.py") + 1:])
+            for key, cmd in plan.items() if key in ("p-only", "extended", "pv")}
+    ptq = plan["ptq"]
+    assert ptq[ptq.index("--finetune_max_epochs") + 1] == ("8" if direct else "2")
+    if not direct:
+        assert not args["p-only"].update_codes and not args["extended"].update_codes
+        assert Path(args["extended"].quantized_model).name == "p-only-export"
+    if "pv" not in plan:
+        assert "--p_finetuned_state_dict" in plan["export-final"]
+        return
+    pv = args["pv"]
+    assert pv.update_codes and pv.update_non_quantized_parameters and pv.update_codebooks_and_scales
+    assert pv.batch_size * pv.model_seqlen == 2**20
+    assert pv.save_every_steps == 128 and pv.max_epochs == 1
+    assert pv.quantized_model == str(tmp_path / "output/ptq/checkpoint")
+    assert pv.max_code_change_per_step == pv.code_trust_ratio == 0.01
+    assert pv.dataset_name.endswith("/pv-hf")
+    if direct:
+        assert (pv.p_optimizer, pv.lr, pv.code_lr) == ("lamb", 1e-4, 1e-2)
+        assert pv.initial_state_dict is None
+    else:
+        assert (pv.p_optimizer, pv.lr, pv.code_lr) == ("adam", 1e-6, 3e-3)
+        assert pv.initial_state_dict == Path(args["extended"].save) / "final_model_state_dict.pt"
+    final = plan["export-final"]
+    assert final[final.index("--pv_finetuned_state_dict") + 1] == str(Path(pv.save) / "final_model_state_dict.pt")
+    assert list(plan)[-3:] == ["export-final", "pv-ppl", "pv-accuracy"]
+    assert plan["pv-ppl"][-1] == str(tmp_path / "output/model")
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_import_checkpoint_skips_prior_training(tmp_path, direct):
+    settings = {} if direct else dict(pipeline="ptq-e2e-pv", e2e_state="old/extended.pt")
+    plan = dict(commands(load_config(config_file(tmp_path, **settings, ptq_checkpoint="old/ptq",
+                                                pv_steps=7, pv_v_lr=0.006))))
+    assert not {"ptq", "p-only", "extended", "float-ppl"} & plan.keys()
+    assert "--eval-only" in plan["prepare-data"]
+    assert str(tmp_path / "old/ptq") in plan["pv"]
+    assert (str(tmp_path / "old/extended.pt") in plan["pv"]) == (not direct)
+    assert plan["pv"][plan["pv"].index("--code_lr") + 1] == "0.006"
+    assert plan["pv"][plan["pv"].index("--max_optimizer_steps") + 1] == "7"
+    assert plan["prepare-pv"][-2:] == ["--steps", "7"]
+
+
+@pytest.mark.parametrize("changes", [
+    dict(pipeline="unknown"), dict(pipeline="ptq-e2e", pv_v_lr=0.1),
+    dict(e2e_state="state"), dict(pipeline="ptq-e2e-pv", ptq_checkpoint="ptq"),
+    dict(pv_steps=True), dict(pv_steps=0), dict(pv_v_lr=float("inf")), dict(pv_p_lr=-1),
+])
+def test_invalid_pv_options(tmp_path, changes):
+    with pytest.raises(ValueError):
+        load_config(config_file(tmp_path, **changes))

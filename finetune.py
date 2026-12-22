@@ -2,13 +2,15 @@
 # See LICENSE-APACHE-2.0 for the original code and LICENSE for GLVQ changes.
 
 """
-Fine-tune continuous GLVQ parameters with fixed discrete codes;
+Fine-tune GLVQ with fixed codes or joint continuous and discrete PV updates.
 based on https://github.com/huggingface/transformers/blob/main/examples/pytorch/language-modeling/run_clm.py
 """
 
 import argparse
+import math
 import os
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Optional
 import datasets
 import torch
@@ -27,17 +29,24 @@ from torch.distributed.fsdp import (
 )
 from tqdm.auto import tqdm
 from src.configurable_adam import ConfigurableAdamW
-from src.datautils import evaluate_perplexity, get_loaders
+from src.datautils import evaluate_perplexity, get_loaders, set_seed
 from src.glvq import GLVQWeight
 from src.memory_efficient_loss import compute_kl_divergence_loss_values
 from src.modelutils import get_model, is_model_for_causal_lm
 from src.fsdp_utils import infer_module_classes
+from src.pv_optimizer import GLVQPVOptimizer
+from src.pv_utils import (
+    create_dequantized_model,
+    get_original_named_parameters_from_fsdp_module,
+    split_quantized_weights_between_ranks,
+)
 from src.utils import master_rank_first, one_rank_at_a_time
 
 
 def add_model_args(parser: argparse.ArgumentParser):
     parser.add_argument("--base_model", type=str, required=True, help="path or name of the teacher model")
     parser.add_argument("--quantized_model", type=str, required=True, help="path to quantized model")
+    parser.add_argument("--initial_state_dict", type=Path, help="Optional fixed-code E2E endpoint for PV")
     parser.add_argument(
         "--model_seqlen", type=int, default=4096, help="Model seqlen and calibration data context length."
     )
@@ -94,6 +103,11 @@ def add_model_args(parser: argparse.ArgumentParser):
 
 
 def add_finetuning_args(parser: argparse.ArgumentParser):
+    parser.add_argument("--update_codes", action="store_true", help="Enable GLVQ PV-Tuning with LAMB")
+    parser.add_argument("--p_optimizer", choices=("lamb", "adam"), default="lamb", help="PV continuous optimizer")
+    parser.add_argument("--code_lr", type=float, default=1e-2, help="PV shadow learning rate")
+    parser.add_argument("--max_code_change_per_step", type=float, default=0.01)
+    parser.add_argument("--code_trust_ratio", type=float, default=0.01)
     parser.add_argument(
         "--update_codebooks_and_scales",
         action="store_true",
@@ -208,7 +222,7 @@ def add_finetuning_args(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--save_final_model",
         action="store_true",
-        help="Export the final fixed-code model independently of validation selection",
+        help="Export the final model independently of validation selection",
     )
 
 
@@ -272,10 +286,17 @@ def load_teacher_model(args: argparse.Namespace, device: torch.device) -> FullyS
     )
 
 
-def load_student_model(args: argparse.Namespace, device: torch.device) -> FullyShardedDataParallel:
-    """
-    Load the GLVQ student for continuous-parameter fine-tuning.
-    """
+def load_e2e_endpoint(model: nn.Module, path: Path):
+    """Keep the exact E2E endpoint, including FP32 embeddings and normalization parameters."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    for name, buffer in model.named_buffers():
+        if name.endswith(".codes") and (name not in state or not torch.equal(buffer, state[name])):
+            raise ValueError(f"E2E codes do not match the PTQ checkpoint at {name}")
+    model.load_state_dict(state, strict=True)
+
+
+def load_student_model(args: argparse.Namespace, device: torch.device):
+    """Return the FSDP student and, for PV, the quantizers behind its dense weights."""
     student_model = get_model(
         args.base_model,
         args.quantized_model,
@@ -283,6 +304,8 @@ def load_student_model(args: argparse.Namespace, device: torch.device) -> FullyS
         trust_remote_code=args.trust_remote_code,
         attn_implementation=args.attn_implementation,
     ).to(args.master_dtype)
+    if args.initial_state_dict is not None:
+        load_e2e_endpoint(student_model, args.initial_state_dict)
     if args.embed_dtype != args.master_dtype:
         student_model.set_output_embeddings(student_model.get_output_embeddings().to(args.embed_dtype))
         student_model.set_input_embeddings(student_model.get_input_embeddings().to(args.embed_dtype))
@@ -293,6 +316,20 @@ def load_student_model(args: argparse.Namespace, device: torch.device) -> FullyS
         student_model.enable_input_require_grads()
     if not any((isinstance(module, GLVQWeight) for module in student_model.modules())):
         raise RuntimeError("The student checkpoint contains no GLVQ weights")
+    quantizers = None
+    if args.update_codes:
+        student_model, quantizers = create_dequantized_model(
+            student_model, reuse_non_quantized=True, dequantized_dtype=args.master_dtype,
+            dequantization_device=device,
+        )
+        # Collect shapes before FSDP partitions parameter storage. The final export
+        # gathers only non-quantized state and the learned representations.
+        param_names = dict(student_model.named_parameters(remove_duplicate=False))
+        state_spec = {
+            name: (tuple(tensor.shape), name in param_names)
+            for name, tensor in student_model.state_dict().items()
+            if name not in quantizers
+        }
     transformer_block_types = list(infer_module_classes(student_model, args.block_type))
     layernorm_types = list(transformers.pytorch_utils.ALL_LAYERNORM_LAYERS)
     extra_block_types = list()
@@ -324,7 +361,15 @@ def load_student_model(args: argparse.Namespace, device: torch.device) -> FullyS
         mixed_precision=mixed_precision,
         device_id=device,
     )
-    return student_model
+    if quantizers is not None:
+        student_model.pv_non_quantized_state_spec = state_spec
+        if torch.distributed.get_world_size() > 1:
+            # Model loading runs one rank at a time. Do not perform collectives here.
+            quantizers = split_quantized_weights_between_ranks(quantizers, verify_checksums=False)
+        for quantizer in quantizers.values():
+            if isinstance(quantizer, GLVQWeight):
+                quantizer.to(device)
+    return student_model, quantizers
 
 
 def wrap_model_with_fsdp_(
@@ -371,6 +416,26 @@ def _continuous_quantized_parameters(model: nn.Module) -> set[nn.Parameter]:
     return quantized_weight_continuous_parameters
 
 
+def create_pv_optimizer(args, student_model, quantizers):
+    """Optimize both P groups and persistent dense V shadows in FP32."""
+    storage = torch.device("cpu") if args.offload_optimizer else None
+    options = dict(
+        lamb=True, debias=True, compute_dtype=torch.float32,
+        exp_avg_device=storage, exp_avg_sq_device=storage,
+        exp_avg_dtype=torch.float32, exp_avg_sq_dtype=torch.float32,
+    )
+    continuous = dict(options, lr=args.lr, betas=(args.adam_beta1, args.adam_beta2), lamb=args.p_optimizer == "lamb")
+    return GLVQPVOptimizer(
+        named_dequantized_params=get_original_named_parameters_from_fsdp_module(student_model),
+        named_quantized_params=quantizers,
+        update_codes=dict(options, lr=args.code_lr, betas=(0.0, 0.95)),
+        update_codebooks_and_scales=continuous.copy(),
+        update_non_quantized_parameters=continuous.copy(),
+        max_code_change_per_step=args.max_code_change_per_step,
+        code_trust_ratio=args.code_trust_ratio,
+    )
+
+
 def create_p_optimizer(
     args: argparse.Namespace, student_model: FullyShardedDataParallel
 ) -> torch.optim.Optimizer:
@@ -412,6 +477,16 @@ def create_p_optimizer(
     )
 
 
+def save_requested(save, device):
+    """Rank zero checks the marker. All ranks must enter checkpoint collectives together."""
+    if save is None:
+        return False
+    requested = torch.distributed.get_rank() == 0 and Path(f"{save}.request").is_file()
+    flag = torch.tensor(int(requested), device=device)
+    torch.distributed.broadcast(flag, src=0)
+    return bool(flag.item())
+
+
 def save_training_state(
     args: argparse.Namespace, metadata: dict, quantized_model: nn.Module, optimizer: torch.optim.Optimizer
 ):
@@ -419,15 +494,25 @@ def save_training_state(
     if args.save is None:
         return
     rank = torch.distributed.get_rank()
-    os.makedirs(args.save, exist_ok=True)
-    if rank == 0:
-        print(f"Saving snapshot to {args.save}")
-        torch.save(metadata, os.path.join(args.save, "metadata.pt"))
+    root = Path(args.save)
+    directory = root
+    if args.update_codes:
+        # Stage all shards in the inactive slot. The previous snapshot remains
+        # readable until metadata.pt is atomically replaced by rank zero.
+        slot = 1 - metadata.get("pv_slot", 1)
+        directory = root / f"slot-{slot}"
+    directory.mkdir(parents=True, exist_ok=True)
     with FullyShardedDataParallel.state_dict_type(quantized_model, StateDictType.LOCAL_STATE_DICT):
-        torch.save(
-            quantized_model.state_dict(), os.path.join(args.save, f"quantized_model_state_dict_rank{rank}.pt")
-        )
-    torch.save(optimizer.state_dict(), os.path.join(args.save, f"optimizer_state_dict_rank{rank}.pt"))
+        torch.save(quantized_model.state_dict(), directory / f"quantized_model_state_dict_rank{rank}.pt")
+    torch.save(optimizer.state_dict(), directory / f"optimizer_state_dict_rank{rank}.pt")
+    torch.distributed.barrier()
+    if args.update_codes:
+        metadata.update(pv_slot=slot, world_size=torch.distributed.get_world_size())
+    if rank == 0:
+        torch.save(metadata, root / "metadata.pt.tmp")
+        os.replace(root / "metadata.pt.tmp", root / "metadata.pt")
+        print(f"Saved step {metadata['total_optimizer_steps']} to {directory}", flush=True)
+    torch.distributed.barrier()
 
 
 def load_training_state(
@@ -435,28 +520,43 @@ def load_training_state(
 ):
     """Load model, optimizer state dict and metadata saved via save_training_state; update parameters in-place"""
     rank = torch.distributed.get_rank()
-    if args.save is None or not os.path.exists(args.save):
+    if args.save is None or not (Path(args.save) / "metadata.pt").is_file():
         if args.save is not None and rank == 0:
             print(f"No checkpoint found at {args.save}")
     else:
+        directory = Path(args.save)
+        saved = torch.load(directory / "metadata.pt", map_location="cpu", weights_only=True)
+        if ("pv_slot" in saved) != args.update_codes:
+            raise ValueError("Checkpoint training mode differs from --update_codes")
+        if args.update_codes:
+            if saved["world_size"] != torch.distributed.get_world_size() or saved["pv_slot"] not in (0, 1):
+                raise ValueError("Incompatible PV rank count or checkpoint slot")
+            directory = directory / f"slot-{saved['pv_slot']}"
+        if saved["grad_steps_accumulated"]:
+            raise ValueError("Cannot resume a partial optimizer update without its gradients")
         with FullyShardedDataParallel.state_dict_type(quantized_model, StateDictType.LOCAL_STATE_DICT):
-            state_dict_ptr = quantized_model.state_dict()
             loaded_state_dict = torch.load(
-                os.path.join(args.save, f"quantized_model_state_dict_rank{rank}.pt"), weights_only=False
+                directory / f"quantized_model_state_dict_rank{rank}.pt", weights_only=False
             )
-            with torch.no_grad():
-                for key in state_dict_ptr:
-                    state_dict_ptr[key].copy_(loaded_state_dict.pop(key))
-                assert len(loaded_state_dict) == 0, f"Unused keys:, {tuple(loaded_state_dict.keys())}"
-            del state_dict_ptr, loaded_state_dict
+            if torch.distributed.get_world_size() == 1:
+                # NO_SHARD returns cloned tensors. Copying into state_dict()
+                # would silently leave the student at its initial weights.
+                quantized_model.load_state_dict(loaded_state_dict, strict=True)
+            else:
+                # LOCAL_STATE_DICT with use_orig_params exposes the flat shards.
+                with torch.no_grad():
+                    for key, shard in quantized_model.state_dict().items():
+                        shard.copy_(loaded_state_dict.pop(key))
+                    assert len(loaded_state_dict) == 0, f"Unused keys:, {tuple(loaded_state_dict.keys())}"
+            del loaded_state_dict
         optimizer.load_state_dict(
             torch.load(
-                os.path.join(args.save, f"optimizer_state_dict_rank{rank}.pt"),
+                directory / f"optimizer_state_dict_rank{rank}.pt",
                 map_location="cpu",
                 weights_only=False,
             )
         )
-        metadata.update(torch.load(os.path.join(args.save, "metadata.pt"), weights_only=True))
+        metadata.update(saved)
         if args.eval_datasets is not None and metadata["early_stop_on"] not in args.eval_datasets:
             if rank == 0:
                 print(
@@ -470,11 +570,17 @@ def load_training_state(
 
 
 def save_model(
-    args: argparse.Namespace, student_model: FullyShardedDataParallel, optimizer: torch.optim.Optimizer
+    args: argparse.Namespace, student_model: FullyShardedDataParallel, optimizer: torch.optim.Optimizer,
+    filename: str = "best_model_state_dict.pt",
 ):
-    """Save continuous GLVQ parameters while preserving codes."""
+    """Consolidate the updated quantizers and the rest of the student."""
+    if args.update_codes:
+        from export import save_pv_state
+
+        save_pv_state(Path(args.save) / filename, student_model, optimizer)
+        return
     assert any((isinstance(module, GLVQWeight) for module in student_model.modules()))
-    save_p_model(args, student_model)
+    save_p_model(args, student_model, filename)
 
 
 def save_p_model(
@@ -559,18 +665,51 @@ def compute_validation_perplexities(args: argparse.Namespace, model: nn.Module, 
     return perplexities
 
 
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(add_help=True)
+    add_model_args(parser)
+    add_data_args(parser)
+    add_finetuning_args(parser)
+    args = parser.parse_args(argv)
+    if args.initial_state_dict and not args.update_codes:
+        parser.error("--initial_state_dict requires --update_codes")
+    if args.save_final_model and not args.save:
+        parser.error("--save_final_model requires --save")
+    if args.save_every_steps is not None and args.save_every_steps < 1:
+        parser.error("--save_every_steps must be positive")
+    if args.update_codes:
+        if args.master_dtype != "float32" or args.embed_dtype not in (None, "float32"):
+            parser.error("PV requires FP32 master weights and embeddings")
+        if not (args.update_codebooks_and_scales and args.update_non_quantized_parameters):
+            parser.error("PV requires --update_codebooks_and_scales and --update_non_quantized_parameters")
+        if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.code_lr)):
+            parser.error("PV learning rates must be positive and finite")
+        if not (0 < args.max_code_change_per_step <= 1 and 0 < args.code_trust_ratio <= 1):
+            parser.error("PV code change and trust limits must be in (0, 1]")
+    return args
+
+
+def reached_budget(args, metadata):
+    return args.max_optimizer_steps is not None and metadata["total_optimizer_steps"] >= args.max_optimizer_steps
+
+
+def clear_gradients(student_model, optimizer):
+    # Chunked KL calls the backbone and head separately, bypassing the root
+    # FSDP forward. Zero the shared flat gradient storage through the original
+    # parameter views before releasing gradients, including frozen P-only groups.
+    student_model.zero_grad(set_to_none=False)
+    optimizer.zero_grad()
+
+
 def main():
+    args = parse_args()
     assert torch.cuda.is_available() and torch.distributed.is_available()
     torch.distributed.init_process_group()
     rank = torch.distributed.get_rank()
     world_size = torch.distributed.get_world_size()
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    parser = argparse.ArgumentParser(add_help=True)
-    add_model_args(parser)
-    add_data_args(parser)
-    add_finetuning_args(parser)
-    args = parser.parse_args()
+    set_seed(args.seed)
     assert torch.distributed.is_initialized()
     assert args.batch_size is not None, "please specify batch size"
     assert args.batch_size % world_size == 0
@@ -603,6 +742,11 @@ def main():
     tokenizer.pad_token = tokenizer.eos_token
     with master_rank_first(local=True):
         dataset = prepare_training_dataset(args)
+    steps_per_epoch = len(dataset) // args.batch_size
+    if not steps_per_epoch:
+        raise ValueError("Training requires at least one complete global batch")
+    if args.max_optimizer_steps is not None and args.max_optimizer_steps > steps_per_epoch * args.max_epochs:
+        raise ValueError("Requested updates exceed the number of complete global batches")
     sampler = torch.utils.data.DistributedSampler(
         dataset, rank=rank, num_replicas=world_size, shuffle=True, seed=args.seed
     )
@@ -623,12 +767,13 @@ def main():
             use_fast_tokenizer=args.use_fast_tokenizer,
         )
         for dataset_name in args.eval_datasets
+        if args.eval_only or args.eval_before_training or args.eval_every_steps
     }
     if rank == 0:
-        print("Training continuous GLVQ parameters with fixed discrete codes")
+        print("Training GLVQ with PV-Tuning" if args.update_codes else "Training with fixed GLVQ codes")
     with one_rank_at_a_time(local=True, group_size=args.limit_parallel_inits):
         teacher_model = load_teacher_model(args, device)
-        student_model = load_student_model(args, device)
+        student_model, quantizers = load_student_model(args, device)
         if rank == 0:
             print("Wrapped model:")
             print(student_model)
@@ -636,7 +781,13 @@ def main():
                 (param.numel() for param in student_model.parameters() if param.requires_grad)
             )
             print(f"Trainable parameters on rank 0: {trainable_parameters:,}")
-    optimizer = create_p_optimizer(args, student_model)
+    if args.update_codes:
+        optimizer = create_pv_optimizer(args, student_model, quantizers)
+        if rank == 0:
+            for group in optimizer.param_groups:
+                print(f"{group['role'].name}: lr={group['lr']} lamb={group['lamb']} betas={group['betas']}")
+    else:
+        optimizer = create_p_optimizer(args, student_model)
     if rank == 0:
         optimizer_parameters = sum(
             (param.numel() for group in optimizer.param_groups for param in group["params"])
@@ -656,8 +807,10 @@ def main():
         best_step=0,
     )
     load_training_state(args, metadata, student_model, optimizer)
+    saved_step = metadata["total_optimizer_steps"]
     torch.distributed.barrier()
     trigger_fsdp_lazy_init_(tokenizer, teacher_model, student_model, device, amp_dtype=args.amp_dtype)
+    clear_gradients(student_model, optimizer)
     if args.eval_only:
         compute_validation_perplexities(args, student_model, eval_datasets)
         torch.distributed.barrier()
@@ -673,6 +826,8 @@ def main():
             print(f"Baseline perplexity ({metric_name}) = {baseline_scores[metric_name]:.9f}")
     stop_training = False
     for current_epoch in range(args.max_epochs):
+        if reached_budget(args, metadata):
+            break
         if current_epoch < metadata["current_epoch"]:
             continue
         sampler.set_epoch(current_epoch)
@@ -680,6 +835,8 @@ def main():
             tqdm(train_dataloader, desc=f"Training epoch #{current_epoch}") if rank == 0 else train_dataloader
         )
         for batch_index, batch in enumerate(batch_iter):
+            if batch_index >= steps_per_epoch * grad_accumulation_steps:
+                break  # Drop the incomplete global tail, including sampler padding.
             if batch_index < metadata["microbatches_since_epoch_start"]:
                 continue
             metadata["microbatches_since_epoch_start"] += 1
@@ -704,22 +861,22 @@ def main():
                     grad_norm = student_model.clip_grad_norm_(args.max_grad_norm)
                     metadata["grad_norm"] = float(grad_norm)
                 optimizer.step()
-                optimizer.zero_grad()
+                clear_gradients(student_model, optimizer)
                 metadata["grad_steps_accumulated"] = 0
                 metadata["total_optimizer_steps"] += 1
                 if args.print_every_steps and metadata["total_optimizer_steps"] % args.print_every_steps == 0:
-                    loss_numerator_and_denominator = torch.tensor(
-                        [metadata["loss_numerator"], metadata["loss_denominator"]],
-                        dtype=torch.float64,
-                        device=device,
-                    )
-                    torch.distributed.all_reduce(
-                        loss_numerator_and_denominator, op=torch.distributed.ReduceOp.SUM
-                    )
-                    (loss_numerator, loss_denominator) = loss_numerator_and_denominator.tolist()
-                    metadata["aggregated_loss"] = loss_numerator / loss_denominator
+                    metrics = [metadata["loss_numerator"], metadata["loss_denominator"]]
+                    if args.update_codes:
+                        stats = [weight.pv_last_stats for _, weight in optimizer.iterate_local_quantized_weights()]
+                        metrics.extend(sum(row[key] for row in stats) for key in ("changed", "total"))
+                    totals = torch.tensor(metrics, dtype=torch.float64, device=device)
+                    torch.distributed.all_reduce(totals)
+                    values = totals.tolist()
+                    metadata["aggregated_loss"] = values[0] / values[1]
                     metadata["loss_numerator"] = metadata["loss_denominator"] = 0
                     if rank == 0:
+                        if args.update_codes:
+                            print(f"PV code updates (last step): {int(values[2])}/{int(values[3])}")
                         print(
                             f"epoch {metadata['current_epoch']}\tbatch {batch_index}",
                             f"\t| total updates = {metadata['total_optimizer_steps']}",
@@ -739,21 +896,23 @@ def main():
                         metadata["best_step"] = metadata["total_optimizer_steps"]
                         if args.keep_best_model:
                             save_model(args, student_model, optimizer)
-                if args.save_every_steps and metadata["total_optimizer_steps"] % args.save_every_steps == 0:
+                requested = args.update_codes and save_requested(args.save, device)
+                if requested or (args.save_every_steps and metadata["total_optimizer_steps"] % args.save_every_steps == 0):
                     save_training_state(args, metadata, student_model, optimizer)
-                if (
-                    args.max_optimizer_steps is not None
-                    and metadata["total_optimizer_steps"] >= args.max_optimizer_steps
-                ):
+                    saved_step = metadata["total_optimizer_steps"]
+                    if requested and rank == 0:
+                        Path(f"{args.save}.request").unlink(missing_ok=True)
+                if reached_budget(args, metadata):
                     stop_training = True
                     break
         if stop_training:
             break
         metadata["microbatches_since_epoch_start"] = 0
         metadata["current_epoch"] += 1
-    save_training_state(args, metadata, student_model, optimizer)
+    if metadata["total_optimizer_steps"] != saved_step:
+        save_training_state(args, metadata, student_model, optimizer)
     if args.save_final_model:
-        save_p_model(args, student_model, "final_model_state_dict.pt")
+        save_model(args, student_model, optimizer, "final_model_state_dict.pt")
 
 
 if __name__ == "__main__":

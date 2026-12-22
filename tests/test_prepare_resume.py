@@ -158,3 +158,43 @@ def test_failed_prepare_removes_stale_completion_marker(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="subprocess interruption"):
         prepare_data.main()
     assert not (output / "complete.txt").exists()
+
+
+def test_direct_skips_e2e(tmp_path, monkeypatch):
+    output = prepare_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--skip-e2e"])
+    prepare_data.main()
+    assert (output / "calibration.pt").exists()
+    assert not (output / "e2e.pt").exists() and not (output / "e2e-hf").exists()
+
+
+def test_pv_packing_preserves_tail_and_validates_saved_data(tmp_path, monkeypatch):
+    from scripts import prepare_pv
+    from run import packed_steps
+
+    source = tmp_path / "train"
+    source.mkdir()
+    dataset = datasets.Dataset.from_dict({"text": ["abcdefg", "hijk", "lmnopqrstuvw"]})
+    dataset.save_to_disk(str(tmp_path / "docs"))
+    shutil.copyfile(next((tmp_path / "docs").glob("*.arrow")), source / "rp-train-0.arrow")
+
+    class Letters:
+        def __call__(self, texts, **kwargs):
+            return {"input_ids": [[ord(c) for c in text] for text in texts]}
+
+    monkeypatch.setattr(prepare_pv.AutoTokenizer, "from_pretrained", lambda *a, **kw: Letters())
+    rows = list(prepare_pv.pack([["abc"], ["def", "ghi"]], Letters(), 4))
+    assert [r["input_ids"] for r in rows] == [list(map(ord, t)) for t in ("abcd", "efgh")]
+    output = tmp_path / "data/pv-hf"
+    monkeypatch.setattr(sys, "argv", ["prepare_pv", "--model", "local", "--redpajama", str(source),
+                        "--output", str(output), "--seqlen", "4", "--batch-size", "2"])
+    prepare_pv.main()
+    assert prepare_pv.valid(output, 4, 2, None)
+    assert packed_steps(tmp_path) == 2
+    assert not prepare_pv.valid(output, 8, 2, None)
+    assert not prepare_pv.valid(output, 4, 2, 3)
+    with next(output.glob("*.arrow")).open("ab") as stream:
+        stream.write(b"changed")
+    assert not prepare_pv.valid(output, 4, 2, None)
+    prepare_pv.main()
+    assert prepare_pv.valid(output, 4, 2, None)

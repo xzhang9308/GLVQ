@@ -196,6 +196,8 @@ class ConfigurableAdamW(torch.optim.Optimizer):
             if param.grad is not None
         ]
 
+        if not flat_params:
+            return  # A sharded worker can own only empty tensors on this step.
         active_group, active_param = flat_params[0]
         active_state = self._maybe_init_state(active_param, active_group)
         active_state_fetched = _fetch_state_to_device(active_state, active_param.device)

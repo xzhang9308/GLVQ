@@ -1,7 +1,8 @@
 {
-  "profile": "mistral7b",
+  "pipeline": "ptq-pv",
+  "profile": "llama2-7b",
   "model": "/path/to/model",
-  "output": "./runs/mistral7b",
+  "output": "./runs/llama2-7b-pv",
   "redpajama": "/path/to/redpajama-arrow-directory",
   "c4": "/path/to/c4-validation.arrow",
   "wiki": "/path/to/wikitext-test.arrow",

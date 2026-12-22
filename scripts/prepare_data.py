@@ -59,11 +59,15 @@ def main():
     parser.add_argument("--c4", required=True)
     parser.add_argument("--wiki", required=True)
     parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--skip-e2e", action="store_true", help="Prepare only PTQ and evaluation tokens")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "complete.txt").unlink(missing_ok=True)
     common = ["--model", args.model, "--sequence-length", str(args.seqlen)]
-    for name, count, seed in [] if args.eval_only else [("calibration", 1024, 0), ("e2e", 2048, 20260811)]:
+    samples = [] if args.eval_only else [("calibration", 1024, 0)]
+    if not args.eval_only and not args.skip_e2e:
+        samples.append(("e2e", 2048, 20260811))
+    for name, count, seed in samples:
         output = args.output / (name + ".pt")
         if not frozen_tokens_complete(output, (count, 1, args.seqlen)):
             command = [
@@ -84,7 +88,7 @@ def main():
                 command += ["--exclude-metadata", str(args.output / "calibration.pt.json")]
             subprocess.run(command, check=True)
     dataset_dir = args.output / "e2e-hf"
-    if not args.eval_only and not e2e_dataset_complete(dataset_dir, 2048, args.seqlen):
+    if not args.eval_only and not args.skip_e2e and not e2e_dataset_complete(dataset_dir, 2048, args.seqlen):
         if dataset_dir.exists():
             # Preserve an interrupted/invalid artifact, including unknown contents.
             backup = dataset_dir.with_name(f".{dataset_dir.name}.incomplete-{uuid.uuid4().hex}")

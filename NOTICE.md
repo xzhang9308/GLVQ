@@ -10,8 +10,8 @@ See LICENSE for details.
 This is the official public reimplementation of GLVQ. The
 original implementation used an internal company framework; this distribution
 redevelops the method using the public engineering base identified below.
-The core learnable lattice is included. Bit allocation and PV-Tuning are not
-included in this release.
+This release includes the learnable lattice and GLVQ PV-Tuning. Mixed-bit
+allocation remains outside its scope.
 
 ## GLVQ
 
@@ -29,14 +29,18 @@ the [previous Apache-2.0 revision](https://github.com/xzhang9308/GLVQ/tree/0537f
 
 Local additions and modifications include the GLVQ lattice implementation,
 Hadamard transforms, companding, activation-aware fitting, fixed-code block
-and end-to-end fine-tuning, checkpoint handling, data preparation and evaluation.
-The distribution adds a portable fixed-recipe launcher and documentation.
+and end-to-end fine-tuning, decoded-space PV code reassignment, checkpoint
+handling, data preparation and evaluation.
+The distribution adds a portable pipeline launcher and documentation.
 The release retains the AQLM-derived calibration, data and distributed-training
 infrastructure. The exported interface supports the fixed GLVQ E8P/full recipe.
 
 ## AQLM and third-party material
 
 This distribution derives from [AQLM at commit `e79a896`](https://github.com/Vahe1994/AQLM/tree/e79a896ed6656fe4ed06193d42d004e7d0bbdbb2).
+The PV implementation adapts AQLM's optimizer and distributed utilities in
+[`src/pv_optimizer.py`](src/pv_optimizer.py) and [`src/pv_utils.py`](src/pv_utils.py)
+to GLVQ. See [PV-Tuning](https://arxiv.org/abs/2405.14852) for the original method.
 The original AQLM code remains licensed under the [Apache License, Version 2.0](LICENSE-APACHE-2.0).
 In files marked as modified for GLVQ, the NTUitive terms apply only to the
 GLVQ contributions. Other third-party material retains its own license terms.

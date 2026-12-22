@@ -287,6 +287,10 @@ class GLVQWeight(nn.Module):
         self.register_buffer("codes", self.encode_vectors(vectors).to(torch.uint8))
 
     @property
+    def shape(self) -> tuple[int, int]:
+        return self.out_features, self.in_features
+
+    @property
     def num_groups(self) -> int:
         return self.in_features // self.config.group_size
 
@@ -615,9 +619,9 @@ class GLVQWeight(nn.Module):
 
     @torch.no_grad()
     def _encode_e8p_block(
-        self, vectors: torch.Tensor, group_index: int, metric: torch.Tensor
+        self, vectors: torch.Tensor, group_index: int, metric: torch.Tensor, *, return_candidates: bool = False
     ) -> torch.Tensor:
-        """Top-K structured E8P assignment followed by exact metric reranking."""
+        """Top-K structured E8P search. PV reranks the shortlist in decoded space."""
         generator = self.generators.detach().float()[group_index]
         offset = self.offsets.detach().float()[group_index]
         latent = torch.linalg.solve(generator, vectors.detach().float().T).T - offset
@@ -625,9 +629,10 @@ class GLVQWeight(nn.Module):
         source_parity = self.e8p_source_parity.to(vectors.device)
         source_ids = torch.arange(256, device=vectors.device, dtype=torch.long)
         metric = (metric.detach().float() + metric.detach().float().T) * 0.5
-        result = torch.empty(vectors.shape[0], 2, device=vectors.device, dtype=torch.uint8)
         chunk_size = self.config.e8p_encode_chunk_size
         topk = min(self.config.e8p_candidate_count, 512)
+        shape = (vectors.shape[0], topk, 2) if return_candidates else (vectors.shape[0], 2)
+        result = torch.empty(shape, device=vectors.device, dtype=torch.uint8)
         for chunk_start in range(0, vectors.shape[0], chunk_size):
             chunk_end = min(chunk_start + chunk_size, vectors.shape[0])
             chunk = latent[chunk_start:chunk_end]
@@ -659,6 +664,9 @@ class GLVQWeight(nn.Module):
             all_codes = torch.cat(candidate_codes, dim=1)
             (_, indices) = torch.topk(all_losses, k=topk, dim=-1, largest=False, sorted=False)
             shortlisted = all_codes.gather(1, indices[..., None].expand(-1, -1, 2)).to(torch.uint8)
+            if return_candidates:
+                result[chunk_start:chunk_end] = shortlisted
+                continue
             points = self._decode_e8p_codes(shortlisted)
             reconstructed = torch.einsum("ij,nkj->nki", generator, points + offset)
             residual = vectors[chunk_start:chunk_end].float()[:, None, :] - reconstructed
