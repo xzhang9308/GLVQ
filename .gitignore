@@ -4,6 +4,10 @@
 # See LICENSE for details.
 
 .venv/
+build/
+dist/
+*.egg-info/
+*.so
 __pycache__/
 .pytest_cache/
 *.py[cod]

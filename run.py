@@ -380,7 +380,10 @@ def main():
         # Bind resume to inputs, settings and exact release source, not a stale success marker.
         digest = hashlib.sha256()
         for path in sorted(
-            [*ROOT.glob("*.py"), *ROOT.glob("src/*.py"), *ROOT.glob("scripts/*.py"), *ROOT.glob("tests/*.py")]
+            [
+                *ROOT.glob("*.py"), *ROOT.glob("src/*.py"), *ROOT.glob("kernel/*.py"),
+                *ROOT.glob("kernel/*.cu"), *ROOT.glob("scripts/*.py"), *ROOT.glob("tests/*.py"),
+            ]
         ):
             if output != ROOT and output in path.parents:
                 continue

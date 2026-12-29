@@ -40,7 +40,10 @@ def hashes(path):
     for file in sorted(path.iterdir()):
         if file.is_file() and file.name != "packing.json":
             with file.open("rb") as stream:
-                result[file.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                result[file.name] = digest.hexdigest()
     return result
 
 

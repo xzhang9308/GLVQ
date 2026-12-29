@@ -10,8 +10,8 @@ See LICENSE for details.
 This is the official public reimplementation of GLVQ. The
 original implementation used an internal company framework; this distribution
 redevelops the method using the public engineering base identified below.
-This release includes the learnable lattice and GLVQ PV-Tuning. Mixed-bit
-allocation remains outside its scope.
+This release includes the learnable lattice, GLVQ PV-Tuning and CUDA
+inference for D8 models. Mixed-bit allocation remains outside its scope.
 
 ## GLVQ
 
