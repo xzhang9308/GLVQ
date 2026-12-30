@@ -11,6 +11,7 @@ from unittest.mock import patch
 import torch
 import triton
 import triton.language as tl
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import StaticCache
 from transformers.models.llama.modeling_llama import LlamaRMSNorm, LlamaSdpaAttention
 
@@ -185,6 +186,9 @@ def decode_ops(model):
     if model.training or len(model.model.layers) != 32 or model.config.hidden_act != "silu":
         raise ValueError("Expected Llama-2 7B in evaluation mode")
     with ExitStack() as stack:
+        # cuDNN can vary between calls for a single masked query over a static
+        # cache. Keep eager decoding and graph capture on the same stable path.
+        stack.enter_context(sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]))
         for index, layer in enumerate(model.model.layers):
             attn = layer.self_attn
             if (

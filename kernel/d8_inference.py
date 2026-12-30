@@ -20,6 +20,7 @@ from transformers.models.qwen2.modeling_qwen2 import Qwen2SdpaAttention
 
 from src.modelutils import get_model
 
+from .d8_safetensors import load_uniform, resolve_model
 from .d8_linear import D8Linear, ProjectionGroup, load_extension, make_tables, validate_projection
 
 _ATTENTION = {"llama": LlamaSdpaAttention, "mistral": MistralSdpaAttention, "qwen2": Qwen2SdpaAttention}
@@ -330,11 +331,14 @@ class GLVQForCausalLM:
 
     @classmethod
     @torch.inference_mode()
-    def from_pretrained(cls, directory, *, device="cuda"):
-        """Load a standalone D8 directory with the installed CUDA operators."""
+    def from_pretrained(cls, directory, *, device="cuda", revision=None, local_files_only=False):
+        """Load a local D8 model or a Uniform Hugging Face repository."""
+        folder = resolve_model(directory, revision=revision, local_files_only=local_files_only)
         with _cuda_device(device) as device:
             load_extension(allow_jit=False)
-            return cls(_load_packed(directory, device), device)
+            if (folder / "model.safetensors").is_file():
+                return cls(_convert(load_uniform(folder), device), device)
+            return cls(_load_packed(folder, device), device)
 
     def save_pretrained(self, directory, *, tokenizer):
         """Save the packed model and tokenizer for subsequent inference."""

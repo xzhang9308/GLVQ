@@ -22,7 +22,7 @@ See LICENSE for details.
 Official PyTorch reimplementation of **GLVQ**, a learnable lattice vector
 quantization method for low-bit large language model compression.
 
-[Installation](#installation) · [Quick Start](#try-the-learnable-lattice) · [Training](#run-and-resume) · [Model Loading](#load-the-final-model) · [CUDA](#cuda-inference) · [License](#source-and-license) · [Citation](#citation)
+[Installation](#installation) · [CPU demo](#try-the-learnable-lattice) · [Training](#release-recipe) · [Training exports](#load-the-final-model) · [CUDA](#cuda-inference) · [Uniform-bit model](#uniform-bit-model) · [License](#source-and-license) · [Citation](#citation)
 
 </div>
 
@@ -36,6 +36,7 @@ PyTorch/AQLM engineering base, without that internal dependency.
 
 ## Updates
 
+- **2026.12.30** — Released GLVQ Llama 2 7B Uniform 2-bit quantized weights on [Hugging Face](https://huggingface.co/xzhang818/GLVQ-Llama-2-7B-2bit-Uniform-PV-1epoch).
 - **2026.12.29** — Added CUDA kernels for GLVQ inference
 - **2026.12.22** — Added [PV-Tuning](https://arxiv.org/abs/2405.14852). **PTQ → PV-Tuning** is now the default.
 - **2026.12.22** — Updated the [GLVQ license](LICENSE).
@@ -56,7 +57,6 @@ PyTorch/AQLM engineering base, without that internal dependency.
 | [CUDA inference](#cuda-inference) | Included |
 | Bit allocation / mixed-bit allocation | **Not included yet** |
 
-The lattice is learned, rather than only using a fixed E8P codebook:
 [`GLVQWeight`](src/glvq.py) registers a trainable full 8×8 generator for each
 input-column group, together with offsets, scales, and companding parameters.
 [`fit_glvq_weight_xtx`](src/glvq.py) alternates code assignment and continuous
@@ -68,24 +68,9 @@ frozen. **P-only** optimizes continuous quantizer parameters; **extended E2E**
 also updates non-quantized model parameters. PV-Tuning updates both continuous
 parameters and discrete codes.
 
-## Release recipe
-
-Set `pipeline` in your configuration to select a training path.
-
-| `pipeline` | Training path | PV learning rates (P / V) |
-| --- | --- | --- |
-| **`ptq-pv`** (default, recommended) | PTQ → PV-Tuning | `1e-4` / `1e-2` |
-| `ptq-e2e` | PTQ → P-only → extended E2E | — |
-| `ptq-e2e-pv` | PTQ → P-only → extended E2E → PV-Tuning | `1e-6` / `3e-3` |
-
-[`recipe.json`](recipe.json) contains the base PTQ settings. Block reconstruction
-runs for up to 8 epochs on the direct path and 2 on the E2E paths.
-Set `"pipeline": "ptq-e2e"` to keep the previous workflow.
-
 ## Installation
 
-Use Linux, Python 3.12, and NVIDIA CUDA GPUs for full quantization/training.
-The launcher supports 1, 2, 4, or 8 GPUs.
+Run the following commands from the repository root on Linux with Python 3.12.
 
 ```bash
 python3.12 -m venv .venv
@@ -95,11 +80,18 @@ python -m pip install -r requirements.txt
 
 Key dependencies in [`requirements.txt`](requirements.txt) include PyTorch
 2.13.0 and Transformers 4.43.4. Install the PyTorch build appropriate for your
-CUDA driver. For optional five-task zero-shot evaluation, install the
-additional dependencies below.
+CUDA driver.
+
+### CUDA operators
+
+For CUDA generation, build and install the [operators](setup.py) once in
+the same environment. Use a BF16-capable NVIDIA GPU (SM80+), CUDA-enabled
+PyTorch, Triton, a matching CUDA toolkit (`nvcc`) and a C++ compiler.
+Skip this step for the CPU demo or FP16 evaluation with `kernel.load_dense`.
 
 ```bash
-python -m pip install -r requirements-eval.txt
+python -m pip install setuptools wheel ninja
+python -m pip install --no-build-isolation --no-deps .
 ```
 
 ## Try the learnable lattice
@@ -114,11 +106,27 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m scripts.demo_lattice
 
 See [`src/glvq.py`](src/glvq.py) and [`scripts/demo_lattice.py`](scripts/demo_lattice.py).
 
+## Release recipe
+
+To quantize your own model, set `pipeline` in your [training config](#prepare-a-full-model-run).
+
+| `pipeline` | Training path | Default PV learning rates (P / V) |
+| --- | --- | --- |
+| **`ptq-pv`** (default, recommended) | PTQ → PV-Tuning | `1e-4` / `1e-2` |
+| `ptq-e2e` | PTQ → P-only → extended E2E | — |
+| `ptq-e2e-pv` | PTQ → P-only → extended E2E → PV-Tuning | `1e-6` / `3e-3` |
+
+[`recipe.json`](recipe.json) contains the base PTQ settings. Block reconstruction
+runs for up to 8 epochs on the direct path and 2 on the E2E paths.
+
+The [uniform-bit model](#uniform-bit-model) used `ptq-pv` with `pv_p_lr=1e-4` and
+`pv_v_lr=6e-3`. Set `pv_steps=1280` to stop at the same update.
+
 ## Prepare a full model run
 
 Copy [`config.example.json`](config.example.json) to `config.json` and replace
 the placeholder paths. Relative paths resolve from the configuration file's
-directory. Use a machine with sufficient GPU memory, host RAM, and storage.
+directory. The launcher supports 1, 2, 4, or 8 NVIDIA GPUs.
 
 | Field | Meaning |
 | --- | --- |
@@ -140,6 +148,11 @@ Obtain models and datasets separately under their own licenses. Model folders
 can be prepared with Hugging Face `snapshot_download`; Arrow inputs come from
 the corresponding datasets caches. Use each model's native tokenizer. Optional
 accuracy evaluation uses the standard lm_eval/Hugging Face caches.
+For the five zero-shot tasks, also install the evaluation dependencies.
+
+```bash
+python -m pip install -r requirements-eval.txt
+```
 
 Preparation freezes 1024 PTQ sequences including validation (seed 0), 2048 E2E
 sequences when needed (seed 20260811), WikiText-2 test text, and 256 C4 windows. E2E sampling
@@ -155,7 +168,7 @@ with 1,048,576 tokens per update. Incomplete batches are dropped.
 # Print commands without outputs, model loading, or importing PyTorch.
 python run.py config.json --dry-run
 
-# Execute; repeat the same command to resume.
+# Run training or resume an interrupted run.
 python run.py config.json
 ```
 
@@ -167,8 +180,8 @@ Each E2E stage runs 1,280 updates and saves every 64 steps. PV saves every
 `touch /path/to/output/pv/checkpoint.request`.
 
 Stage handoffs and final evaluation use the
-**fixed-budget final checkpoint**. `best_model_state_dict.pt` is diagnostic;
-the launcher does not select it for the next stage or final reporting.
+**fixed-budget final checkpoint**. The launcher saves
+`best_model_state_dict.pt` for diagnostics only.
 
 To resume, repeat the command with the same code, configuration, inputs and output directory.
 
@@ -181,7 +194,9 @@ Evaluation materializes BF16 weights and full logits on the GPU.
 
 ## Load the final model
 
-Run from this directory with the same base model and package environment:
+The training run saves per-layer checkpoints in `output/model/`. Load them
+with the original base model and tokenizer. Only load pickle files you trust.
+For the weights on Hugging Face, see [Uniform-bit model](#uniform-bit-model).
 
 ```python
 import torch
@@ -199,38 +214,22 @@ model.to(device="cuda", dtype=torch.bfloat16).eval()
 # Load the tokenizer from /path/to/base-model.
 ```
 
-`model/` contains this implementation's layer checkpoints, not a directory
-that can be passed directly to `AutoModelForCausalLM.from_pretrained`. Loading
-requires this code and the base model. Layer files use Python pickle: load
-only trusted files.
-
-`GLVQLinear` decodes weights and uses floating-point matrix multiplication;
-the example above materializes BF16 Linear layers for evaluation.
-**2-bit describes the packed codes**
-(two bytes per eight weights). Generators, scales, and other metadata bring the
-quantized Linear representation to roughly 2.25 BPW for the release settings,
-excluding embeddings and the LM head. Training checkpoints also retain
-initialization state and may include module caches; their file size is not a
-compact deployment-size measurement. Export/merge does not implement compact
-safetensors deployment.
+The example materializes BF16 Linear layers for evaluation. Each 16-bit code
+represents eight weights. With generators, FP32 scales and other metadata,
+the quantized projections use roughly 2.25 bits per weight. Training
+checkpoints may also contain initialization state and caches.
 
 ## CUDA inference
 
-All four profiles use the same commands. Run from the repository root on
-Linux with one BF16-capable NVIDIA GPU (SM80+), CUDA-enabled PyTorch,
-Triton and Transformers 4.43.4.
+All four profiles support the two paths below for local training exports.
+For the [uniform-bit model](#uniform-bit-model) on Hugging Face, skip conversion.
 
-**1. Build and install the [CUDA operators](setup.py) once** in your PyTorch
-environment. This step requires a matching CUDA toolkit (`nvcc`) and a C++ compiler.
+### Convert once and reuse
 
-```bash
-python -m pip install setuptools wheel ninja
-python -m pip install --no-build-isolation --no-deps .
-```
-
-**2. [Convert a checkpoint](convert.py) once** using its matching local base
-model and trusted D8 layer export (`output/model` or `output/ptq/checkpoint`).
-Choose a new output directory. It contains the packed weights, model
+[Install the CUDA operators](#cuda-operators), then [convert a checkpoint](convert.py)
+using the local base model and its matching D8 layer export
+(`output/model` or `output/ptq/checkpoint`).
+Choose a new output directory. It contains `glvq_d8.pt`, the model
 configuration and tokenizer. Conversion runs in PyTorch and leaves the
 export unchanged.
 
@@ -239,25 +238,27 @@ python convert.py --model /path/to/base-model --checkpoint /path/to/output/model
     --output ./outputs/d8
 ```
 
-**3. [Generate](generate.py)** using only the converted directory and the
-installed operators. This path skips weight conversion and CUDA extension builds.
+[Generate](generate.py) using only the converted directory and the installed operators.
 
 ```bash
 python generate.py --model ./outputs/d8 \
     --prompt "The capital of France is" --max-new-tokens 64
 ```
 
-**Direct loading** is also available. Supply `--checkpoint` to
-[convert in memory](kernel/d8_linear.py) on each load. This uses the installed
-operators when available. Otherwise it builds and caches them on first use
-with the toolchain from step 1.
+### Load a training export directly
+
+Supply `--checkpoint` to [convert in memory](kernel/d8_linear.py) on each load.
+This uses the installed operators when available. Otherwise it builds and
+caches them on first use with the [CUDA toolchain](#cuda-operators).
 
 ```bash
 python generate.py --model /path/to/base-model --checkpoint /path/to/output/model \
     --prompt "The capital of France is" --max-new-tokens 64
 ```
 
-Both paths support one unpadded prompt, greedy decoding and up to 4096 tokens
+### Generation settings
+
+All paths support one unpadded prompt, greedy decoding and up to 4096 tokens
 including the prompt. CUDA Graph replay is enabled by default (`--no-graph`
 for eager decoding). Triton may compile on first use. Prefill reconstructs
 one projection at a time. [Single-token decoding](kernel/d8_gemv.cu) uses an
@@ -280,6 +281,44 @@ out = model.generate(ids, max_new_tokens=64)
 print(tokenizer.decode(out[0], skip_special_tokens=True))
 ```
 
+## Uniform-bit model
+
+[GLVQ-Llama-2-7B-2bit-Uniform-PV-1epoch](https://huggingface.co/xzhang818/GLVQ-Llama-2-7B-2bit-Uniform-PV-1epoch)
+uses 2-bit codes for every attention and MLP projection and one INT4 log scale
+per 128 weights. The quantized projections use 2.035 bits per weight including
+metadata. Embeddings, the LM head and norms use FP16.
+
+The `PV-1epoch` suffix denotes a one-epoch PV-Tuning budget. We selected step
+1,280 of 1,307. See the [training settings](#release-recipe).
+
+After [installing the CUDA operators](#cuda-operators), run [generate.py](generate.py)
+directly with the Hugging Face ID. The download includes the weights, configs
+and tokenizer. No base model or conversion step is required.
+
+```bash
+python generate.py --model xzhang818/GLVQ-Llama-2-7B-2bit-Uniform-PV-1epoch \
+    --prompt "The capital of France is" --max-new-tokens 64
+```
+
+For offline use, pass the downloaded directory to `--model` or use
+`--local-files-only` with a cached Hub snapshot. Use `--revision` to pin a snapshot.
+
+In Python, load the model once and reuse it across requests.
+
+```python
+import kernel
+from transformers import AutoTokenizer
+
+repo = "xzhang818/GLVQ-Llama-2-7B-2bit-Uniform-PV-1epoch"
+tokenizer = AutoTokenizer.from_pretrained(repo, trust_remote_code=False)
+model = kernel.GLVQForCausalLM.from_pretrained(repo)
+ids = tokenizer("The capital of France is", return_tensors="pt").input_ids
+print(tokenizer.decode(model.generate(ids, max_new_tokens=64)[0], skip_special_tokens=True))
+```
+
+CUDA generation uses BF16. To load the full decoded weights in FP16 as a
+standard Transformers model, use `kernel.load_dense(repo)`.
+
 ## Tests
 
 ```bash
@@ -292,6 +331,7 @@ checkpoint recovery, export and evaluation. CUDA-only tests skip automatically
 on CPU hosts. For the full-model test, set `GLVQ_BASE` to the local base
 model and `GLVQ_EXPORT` to its D8 layer export. With the operators installed,
 set `GLVQ_TEST_PACKED=1` to also compare the saved model with direct loading.
+Set `GLVQ_UNIFORM` to the downloaded uniform-bit model directory to test loading it offline.
 
 ## Source and license
 
